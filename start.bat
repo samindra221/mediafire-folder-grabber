@@ -6,6 +6,7 @@ if errorlevel 1 (
   pause
   exit /b
 )
-start "" http://localhost:3000
+if "%PORT%"=="" set PORT=3000
+start "" http://localhost:%PORT%
 node server.js
 pause

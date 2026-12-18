@@ -26,6 +26,7 @@
   .bar > div { height:100%; width:0; background:var(--ok); transition:width .2s; }
   .head { display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap; margin-bottom:8px; }
   .head h2 { font-size:16px; margin:0; }
+  .head .actions { display:flex; gap:8px; flex-wrap:wrap; }
   ul { list-style:none; margin:0; padding:0; max-height:420px; overflow:auto; border-top:1px solid var(--line); }
   li { display:flex; align-items:center; gap:10px; padding:8px 4px; border-bottom:1px solid var(--line); }
   li .name { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
@@ -50,11 +51,14 @@
   <div class="card" id="results" hidden>
     <div class="head">
       <h2 id="title"></h2>
-      <div>
+      <div class="actions">
+        <button class="secondary" id="stop" hidden>Stop</button>
+        <button class="secondary" id="retry" hidden>Retry failed</button>
         <button class="secondary" id="toggle">Select none</button>
         <button id="dlall">Download all</button>
       </div>
     </div>
+    <p class="note" id="summary" style="margin:0 0 10px"></p>
     <div class="row" style="margin-bottom:10px">
       <label style="display:flex;align-items:center;gap:6px;white-space:nowrap">
         <input type="checkbox" id="direct" checked> Save directly (no prompts) to:
@@ -63,13 +67,17 @@
     </div>
     <ul id="list"></ul>
     <div class="bar" id="bar"><div></div></div>
-    <p class="note">Files download one after another. If your browser asks to allow multiple downloads, choose Allow.</p>
+    <p class="note">Files download one after another. Files that are already in the folder at the right size are skipped, so you can safely run it again. If your browser asks to allow multiple downloads, choose Allow.</p>
   </div>
 </main>
 
 <script>
 const $ = id => document.getElementById(id);
+const sleep = ms => new Promise(r => setTimeout(r, ms));
 let files = [];
+let failedIdx = [];
+let stopRequested = false;
+let currentAbort = null;
 
 const fmt = n => {
   if (!n) return '';
@@ -78,6 +86,12 @@ const fmt = n => {
   return n.toFixed(i ? 1 : 0) + ' ' + u[i];
 };
 const setStatus = (t, err) => { $('status').textContent = t; $('status').className = err ? 'err' : ''; };
+
+function updateSummary() {
+  const picked = [...$('list').querySelectorAll('input:checked')].map(b => files[+b.dataset.i]);
+  const bytes = picked.reduce((sum, f) => sum + f.size, 0);
+  $('summary').textContent = `${picked.length} of ${files.length} selected` + (bytes ? ` · ${fmt(bytes)}` : '');
+}
 
 $('load').onclick = async () => {
   const url = $('url').value.trim();
@@ -89,6 +103,9 @@ $('load').onclick = async () => {
     const j = await r.json();
     if (!r.ok) throw new Error(j.error || 'Request failed');
     files = j.files.filter(f => f.link);
+    failedIdx = [];
+    $('retry').hidden = true;
+    $('toggle').textContent = 'Select none';
     $('title').textContent = `${j.name} — ${files.length} file${files.length === 1 ? '' : 's'}`;
     $('list').innerHTML = '';
     files.forEach((f, i) => {
@@ -98,6 +115,7 @@ $('load').onclick = async () => {
       li.querySelector('.name').title = f.path;
       $('list').appendChild(li);
     });
+    updateSummary();
     $('results').hidden = false;
     setStatus(files.length ? '' : 'No downloadable files found in that folder.', !files.length);
   } catch (e) { setStatus(e.message, true); }
@@ -109,54 +127,75 @@ $('toggle').onclick = () => {
   const any = boxes.some(b => b.checked);
   boxes.forEach(b => b.checked = !any);
   $('toggle').textContent = any ? 'Select all' : 'Select none';
+  updateSummary();
 };
 
-$('dlall').onclick = async () => {
-  const picked = [...$('list').querySelectorAll('input:checked')].map(b => +b.dataset.i);
-  if (!picked.length) return setStatus('Select at least one file.', true);
-  $('dlall').disabled = true; $('bar').style.display = 'block';
+$('list').addEventListener('change', updateSummary);
+
+async function run(indices) {
+  stopRequested = false;
+  $('dlall').disabled = true; $('retry').hidden = true; $('stop').hidden = false;
+  $('bar').style.display = 'block'; $('bar').firstElementChild.style.width = '0';
   setStatus('');
-  if ($('direct').checked) {
-    let failed = 0;
-    for (let n = 0; n < picked.length; n++) {
-      const i = picked[n], f = files[i];
-      $('s' + i).textContent = '⏳';
-      setStatus(`Saving ${n + 1} of ${picked.length}: ${f.name}`);
-      try {
+  const direct = $('direct').checked;
+  let done = 0, skipped = 0;
+  const failed = [];
+
+  for (let n = 0; n < indices.length && !stopRequested; n++) {
+    const i = indices[n], f = files[i], state = $('s' + i);
+    state.textContent = '⏳'; state.title = '';
+    setStatus(`${direct ? 'Saving' : 'Starting'} ${n + 1} of ${indices.length}: ${f.name}`);
+    try {
+      if (direct) {
+        currentAbort = new AbortController();
         const r = await fetch('/api/save', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ link: f.link, name: f.name, relpath: f.path, dest: $('dest').value }),
+          body: JSON.stringify({ link: f.link, name: f.name, relpath: f.path, size: f.size, dest: $('dest').value }),
+          signal: currentAbort.signal,
         });
         const j = await r.json();
         if (!r.ok) throw new Error(j.error || 'failed');
-        $('s' + i).textContent = '✓';
-      } catch (e) {
-        failed++;
-        $('s' + i).textContent = '✗';
-        $('s' + i).title = e.message;
+        if (j.skipped) {
+          skipped++;
+          state.textContent = '↷'; state.title = 'Already downloaded, skipped';
+        } else {
+          done++;
+          state.textContent = '✓';
+        }
+      } else {
+        const a = document.createElement('a');
+        a.href = `/api/download?link=${encodeURIComponent(f.link)}&name=${encodeURIComponent(f.name)}`;
+        a.download = f.name;
+        document.body.appendChild(a); a.click(); a.remove();
+        done++;
+        state.textContent = '✓';
+        await sleep(1200);
       }
-      $('bar').firstElementChild.style.width = ((n + 1) / picked.length * 100) + '%';
+    } catch (e) {
+      if (stopRequested) { state.textContent = ''; break; }
+      failed.push(i);
+      state.textContent = '✗'; state.title = e.message;
     }
-    setStatus(failed ? `Done with ${failed} failed (hover ✗ for the reason). Saved to ${$('dest').value}` : `All saved to ${$('dest').value}`, !!failed);
-    $('dlall').disabled = false;
-    return;
+    $('bar').firstElementChild.style.width = ((n + 1) / indices.length * 100) + '%';
   }
-  for (let n = 0; n < picked.length; n++) {
-    const i = picked[n], f = files[i];
-    $('s' + i).textContent = '⏳';
-    const a = document.createElement('a');
-    a.href = `/api/download?link=${encodeURIComponent(f.link)}&name=${encodeURIComponent(f.name)}`;
-    a.download = f.name;
-    document.body.appendChild(a); a.click(); a.remove();
-    $('s' + i).textContent = '✓';
-    $('bar').firstElementChild.style.width = ((n + 1) / picked.length * 100) + '%';
-    setStatus(`Started ${n + 1} of ${picked.length}`);
-    await new Promise(r => setTimeout(r, 1200));
-  }
-  setStatus('All downloads started. Check your browser downloads.');
-  $('dlall').disabled = false;
+
+  currentAbort = null;
+  failedIdx = failed;
+  $('stop').hidden = true; $('retry').hidden = !failed.length; $('dlall').disabled = false;
+  const parts = [`${done} ${direct ? 'saved' : 'started'}`];
+  if (skipped) parts.push(`${skipped} skipped (already there)`);
+  if (failed.length) parts.push(`${failed.length} failed (hover ✗ for the reason)`);
+  setStatus((stopRequested ? 'Stopped. ' : '') + parts.join(', ') + (direct ? `. Folder: ${$('dest').value}` : '. Check your browser downloads.'), failed.length > 0);
+}
+
+$('dlall').onclick = () => {
+  const picked = [...$('list').querySelectorAll('input:checked')].map(b => +b.dataset.i);
+  if (!picked.length) return setStatus('Select at least one file.', true);
+  run(picked);
 };
+$('retry').onclick = () => run(failedIdx.slice());
+$('stop').onclick = () => { stopRequested = true; if (currentAbort) currentAbort.abort(); };
 
 fetch('/api/defaultdest').then(r => r.json()).then(j => { $('dest').value = j.dest; }).catch(() => {});
 
