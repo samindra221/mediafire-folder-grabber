@@ -50,3 +50,7 @@ The tests use a fake MediaFire, so they need no internet connection.
 ## How it works
 
 The server reads the folder through MediaFire's public API, finds each file's direct link, and streams the file to disk (or to your browser). A small server is needed because MediaFire blocks direct requests from web pages. Only `mediafire.com` addresses are ever fetched.
+
+## License
+
+[MIT](LICENSE)

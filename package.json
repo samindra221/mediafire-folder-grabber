@@ -3,6 +3,7 @@
   "version": "1.0.0",
   "description": "Local web tool that lists every file in a public MediaFire folder and downloads them all in one click.",
   "private": true,
+  "license": "MIT",
   "main": "server.js",
   "scripts": {
     "start": "node server.js",

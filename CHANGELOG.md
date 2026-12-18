@@ -13,6 +13,7 @@ First tagged release.
 - A bare folder key is accepted as well as a full link.
 - Test suite (`npm test`) with a fake MediaFire, and a `package.json`.
 - `start.bat` respects the `PORT` environment variable.
+- MIT license.
 
 ### Security
 - Rejects requests with an unexpected Host or Origin header, so other websites cannot use the local server to write files or read folders (CSRF and DNS rebinding).
